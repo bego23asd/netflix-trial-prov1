@@ -111,10 +111,26 @@ async def send_trial(user_email: str, debug: bool = False) -> dict:
                 }
 
             resp2 = await client.post(URL, json=payload2, headers=headerz)
+            text2 = resp2.text.lower()
 
-            if resp2.status_code == 200 and '"errors"' not in resp2.text.lower():
+            if '"errors"' in text2:
+                return {
+                    "success": False,
+                    "message": "Screen update was rejected by Netflix.",
+                    "debug": resp2.text[:400] if debug else "",
+                }
+
+            # New Netflix signup flow: it sends an email MAGIC LINK instead of
+            # granting the trial directly. Detect that screen and tell the truth.
+            if "email-register-link-sent" in text2 or "sign-up link" in text2:
+                return {
+                    "success": True,
+                    "message": "A sign-up link email was sent. The user must TAP/click the link in the email to finish signing up (30-day trial follows after).",
+                    "debug": "Netflix returned the 'email-register-link-sent' screen.",
+                }
+
+            if resp2.status_code == 200:
                 return {"success": True, "message": "Successfully sent 30 days trial for your email"}
-
             return {
                 "success": False,
                 "message": f"Screen update was rejected by Netflix (status {resp2.status_code}).",
