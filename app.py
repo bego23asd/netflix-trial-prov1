@@ -21,9 +21,9 @@ TIMEOUT = 60  # generous: Render free tier has cold starts
 NFVDID_VALUE = "BQFmAAEBEDfQY0dAGiJZuocAfFU2CQpAYdUwSM-D1OYmnErF2ElCBLm3CS95c_ywNg2ALWYqpR11S7Q7F8GGn_WlsEleYshSjx9uKQE-KVY35tPLE1ZtgQ%3D%3D"
 
 
-def make_payloads(user_email: str, flwssn: str) -> tuple:
-    """Build the two GraphQL payloads for a given email + flow session."""
-    payload1 = {
+def make_payload(user_email: str, flwssn: str) -> dict:
+    """Build the CLCSWebInitSignup payload (the opening call)."""
+    return {
         "operationName": "CLCSWebInitSignup",
         "variables": {
             "inputNode": "WELCOME",
@@ -45,36 +45,13 @@ def make_payloads(user_email: str, flwssn: str) -> tuple:
         },
     }
 
-    payload2 = {
-        "operationName": "CLCSScreenUpdate",
-        "variables": {
-            "format": "HTML",
-            "imageFormat": "PNG",
-            "locale": "en-IN",
-            "serverState": "Bgjru+vcAxLTAf/qOOEwXPLVxW+7Jod9WpjYuKN8j1qfhQpzCK4mmQts5eMSeaP+l7s6NKcNBO4rmYabFFCVnMpCH3ib4AicvXAKm30Z+s5W3Cst0D0BK5x/pwn3QmByi/OgGwU/fzaiR5oxSlZe4fKVexWHISkE4GMzJqLaaXQR0M73ynZB9idNBfqsz3RA5WJN+DGAbVUOZlWl8eZqffvQpp/5MGubeQFpdwKqkAx1nHh7/xI1i9tDU0KLgrvkZrbe6nQ1MX2nc9TBxqnVVxtc3ptHdqydP1wlIu0YBiIOCgydgLg1SvK6tSPOff8=",
-            "serverScreenUpdate": "Bgjru+vcAxKSAjDnHOxlaIbFSbwaWzZo/REHFnNG7OtpcXdKTDlcL4/o+huGi/fNW+jrqNDqDSsv1iytiG/ZtvO9ierUE9M1Kc/yEj9JsSiG3XpPciFDzPd6psSaG68XLbos+Qie0wniXCtJyWDLDuLd9ayCMB8qGCxwbov6B41kCQY/zArwlecm0GNoJdd5jvZfBJVtytD6mMCYnPA/9zhX4okj+6IGet9xOCYt76IDiuyESxgKbaOLcd6DQIDSBf4m/lYi2Tasj7olPkCaDIXxjU+0UY+b7eDyhvi2if2vt6510ARrGsSZq8DaazQmrpAbfiCW47s1/1mR59vUMYeT8VCqqAvbNwipqyP1DQMHtoTnCoWns0+x6IgYBiIOCgx9EW4i3i9SUswnHEg=",
-            "inputFields": [
-                {"name": "email", "value": {"stringValue": user_email}},
-                {"name": "pipcConsent", "value": {"booleanValue": False}},
-            ],
-        },
-        "extensions": {
-            "persistedQuery": {
-                "id": "0fd81de7-07af-4c7d-802f-0f4ea4181aa3",
-                "version": 102,
-            }
-        },
-    }
-
-    return payload1, payload2
-
 
 def build_cookie_header(flwssn: str) -> str:
     """Build the cookie header purely from known values."""
     return f"nfvdid={NFVDID_VALUE}; flwssn={flwssn}"
 
 
-def build_headers(flwssn: str) -> dict:
+def build_headers(req_id: str, top_uuid: str, flwssn: str) -> dict:
     """Build the full request headers including the Cookie header."""
     return {
         'User-Agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36',
@@ -82,8 +59,8 @@ def build_headers(flwssn: str) -> dict:
         'Origin': 'https://www.netflix.com',
         'Referer': 'https://www.netflix.com/',
         'Accept-Language': 'en-US,en;q=0.9',
-        'x-netflix.request.id': str(uuid.uuid4()),
-        'x-netflix.request.toplevel.uuid': str(uuid.uuid4()),
+        'x-netflix.request.id': req_id,
+        'x-netflix.request.toplevel.uuid': top_uuid,
         'x-netflix.request.clcs.bucket': 'high',
         'x-netflix.context.form-factor': 'phone',
         'x-netflix.context.app-version': 'v38c5b0da',
@@ -92,11 +69,50 @@ def build_headers(flwssn: str) -> dict:
     }
 
 
+def find_path(obj, target, path=""):
+    """Walk a JSON tree and return the path to the first key occurrence."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == target:
+                return path + "/" + k
+            r = find_path(v, target, path + "/" + k)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            r = find_path(v, target, path + f"[{i}]")
+            if r:
+                return r
+    return None
+
+
+def list_screen_updates(node, out=None):
+    """Collect every serverScreenUpdate string in the component tree."""
+    if out is None:
+        out = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "serverScreenUpdate" and isinstance(v, str):
+                out.append(v)
+            list_screen_updates(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            list_screen_updates(v, out)
+    return out
+
+
 async def send_trial(user_email: str, debug: bool = False) -> dict:
-    """Send the two GraphQL payloads for a trial."""
+    """Send the two GraphQL payloads for a trial.
+
+    Payload #2 must be built DYNAMICALLY: Netflix returns a fresh
+    serverState + serverScreenUpdate on the first call, and the second
+    call has to echo THAT state or the flow stalls / no email is sent.
+    """
     flwssn = str(uuid.uuid4())
-    payload1, payload2 = make_payloads(user_email, flwssn)
-    headerz = build_headers(flwssn)
+    req_id = str(uuid.uuid4())
+    top_uuid = str(uuid.uuid4())
+    payload1 = make_payload(user_email, flwssn)
+    headerz = build_headers(req_id, top_uuid, flwssn)
 
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -109,6 +125,49 @@ async def send_trial(user_email: str, debug: bool = False) -> dict:
                     "message": "Signup init was rejected by Netflix.",
                     "debug": detail or "Pass {'debug': true} in the request body to see Netflix's raw reply.",
                 }
+
+            # Fresh state from call #1
+            import json
+
+            try:
+                obj = json.loads(resp1.text)
+                screen = obj["data"]["clcsWebInitSignup"]["screen"]
+                fresh_server_state = screen.get("serverState")
+                updates = list_screen_updates(screen.get("componentTree", {}))
+                # The email-submit button's serverScreenUpdate is the longest one;
+                # header links are shorter (~288 chars).
+                fresh_screen_update = max(updates, key=len) if updates else None
+            except Exception:
+                fresh_server_state = None
+                fresh_screen_update = None
+
+            if not fresh_server_state or not fresh_screen_update:
+                return {
+                    "success": False,
+                    "message": "Could not read the fresh screen state from Netflix.",
+                    "debug": resp1.text[:400] if debug else "",
+                }
+
+            payload2 = {
+                "operationName": "CLCSScreenUpdate",
+                "variables": {
+                    "format": "HTML",
+                    "imageFormat": "PNG",
+                    "locale": "en-IN",
+                    "serverState": fresh_server_state,
+                    "serverScreenUpdate": fresh_screen_update,
+                    "inputFields": [
+                        {"name": "email", "value": {"stringValue": user_email}},
+                        {"name": "pipcConsent", "value": {"booleanValue": False}},
+                    ],
+                },
+                "extensions": {
+                    "persistedQuery": {
+                        "id": "0fd81de7-07af-4c7d-802f-0f4ea4181aa3",
+                        "version": 102,
+                    }
+                },
+            }
 
             resp2 = await client.post(URL, json=payload2, headers=headerz)
             text2 = resp2.text.lower()
