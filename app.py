@@ -16,6 +16,7 @@ app = Flask(__name__)
 CORS(app)  # allow cross-origin requests from the Vercel frontend
 
 URL = "https://web.prod.cloud.netflix.com/graphql"
+TIMEOUT = 60  # generous: Render free tier has cold starts
 
 NFVDID_VALUE = "BQFmAAEBEDfQY0dAGiJZuocAfFU2CQpAYdUwSM-D1OYmnErF2ElCBLm3CS95c_ywNg2ALWYqpR11S7Q7F8GGn_WlsEleYshSjx9uKQE-KVY35tPLE1ZtgQ%3D%3D"
 
@@ -91,24 +92,34 @@ def build_headers(flwssn: str) -> dict:
     }
 
 
-async def send_trial(user_email: str) -> dict:
+async def send_trial(user_email: str, debug: bool = False) -> dict:
     """Send the two GraphQL payloads for a trial."""
     flwssn = str(uuid.uuid4())
     payload1, payload2 = make_payloads(user_email, flwssn)
     headerz = build_headers(flwssn)
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             resp1 = await client.post(URL, json=payload1, headers=headerz)
 
             if '"errors"' in resp1.text.lower():
-                return {"success": False, "message": "Signup init failed. Check the email / recaptcha state."}
+                detail = resp1.text[:400] if debug else ""
+                return {
+                    "success": False,
+                    "message": "Signup init was rejected by Netflix.",
+                    "debug": detail or "Pass {'debug': true} in the request body to see Netflix's raw reply.",
+                }
 
             resp2 = await client.post(URL, json=payload2, headers=headerz)
 
             if resp2.status_code == 200 and '"errors"' not in resp2.text.lower():
                 return {"success": True, "message": "Successfully sent 30 days trial for your email"}
-            return {"success": False, "message": f"Screen update failed (status {resp2.status_code})."}
+
+            return {
+                "success": False,
+                "message": f"Screen update was rejected by Netflix (status {resp2.status_code}).",
+                "debug": resp2.text[:400] if debug else "",
+            }
     except Exception as e:
         return {"success": False, "message": f"Something broke: {e}. Maybe your internet sucks."}
 
@@ -122,11 +133,12 @@ def index():
 def api_send_trial():
     data = request.get_json(silent=True) or {}
     email = (data.get("email") or "").strip()
+    debug = bool(data.get("debug"))
 
     if not email or "@" not in email:
         return jsonify({"success": False, "message": "Please enter a valid email address."}), 400
 
-    result = asyncio.run(send_trial(email))
+    result = asyncio.run(send_trial(email, debug=debug))
     return jsonify(result)
 
 
